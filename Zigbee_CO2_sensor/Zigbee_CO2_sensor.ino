@@ -13,9 +13,8 @@
 // ---------- Pins ----------
 // #define I2C_SDA 2 // esp32-c5 dev board
 // #define I2C_SCL 3 // esp32-c5 dev board
-#define I2C_SDA 10 // esp32-h2 Super Mini 
+#define I2C_SDA 10 // esp32-h2 Super Mini
 #define I2C_SCL 11 // esp32-h2 Super Mini
-
 
 // #define WS2812_GPIO 27 // esp32-c5 dev board
 #define WS2812_GPIO 8 // esp32-h2 Super Mini
@@ -30,31 +29,15 @@ static constexpr uint8_t SCD4X_I2C_ADDR = 0x62;
 #define EP_LED_DIM  12
 #define EP_ALARM    13
 
-// ------------ Common -------------------
-static bool g_zclReady = false;
-static uint32_t g_connectedAt = 0;
-
-// ------------ LED ----------------------
-static bool g_ledEnabled = true;
-static uint8_t g_ledLevel100 = 40;  // стартовая яркость в %, 0..100
-
-// ------------- Binary ------------------
-static bool g_alarm = false; 
-
-
-// ------------- For blink ---------------
-static uint16_t g_lastCO2 = 0;
-static bool g_hasCO2 = false;
-
 // ---------- Timing ----------
-static constexpr uint32_t SENSOR_POLL_MS = 1000;   
+static constexpr uint32_t SENSOR_POLL_MS = 1000;
 static constexpr uint32_t ZB_REPORT_MS   = 30000;
 
-// ----------- PPM Limits -----------------
-static uint16_t green_ppm = 800;
-static uint16_t yellow_ppm = 1200;
-static uint16_t orange_ppm = 1800;
-static uint16_t red_ppm = 1999; // for SCD40
+// ---------- CO2 levels (ppm) ----------
+static constexpr uint16_t green_ppm  = 800;
+static constexpr uint16_t yellow_ppm = 1200;
+static constexpr uint16_t orange_ppm = 1800;
+static constexpr uint16_t red_ppm    = 1999;  // SCD40 upper range -> red + alarm
 
 // ---------- Objects ----------
 Adafruit_NeoPixel pixels(WS2812_LEDS, WS2812_GPIO, NEO_GRB + NEO_KHZ800);
@@ -63,11 +46,17 @@ SensirionI2cScd4x scd4x;
 
 ZigbeeTempSensor zbTempHum(EP_TEMP_HUM);
 ZigbeeCarbonDioxideSensor zbCO2(EP_CO2);
-ZigbeeDimmableLight zbLedDim = ZigbeeDimmableLight(EP_LED_DIM);
+ZigbeeDimmableLight zbLedDim(EP_LED_DIM);
 ZigbeeBinary zbAlarm(EP_ALARM);
 
-
 // ---------- State ----------
+static bool g_ledEnabled = true;
+static uint8_t g_ledLevel100 = 40;  // max brightness in %, 0..100
+
+static uint16_t g_lastCO2 = 0;
+static bool g_hasCO2 = false;
+static bool g_alarm = false;
+
 static uint32_t lastPoll = 0;
 static uint32_t lastReport = 0;
 
@@ -79,30 +68,34 @@ static void setLedRGB(uint8_t r, uint8_t g, uint8_t b) {
   pixels.show();
 }
 
-static void setLedByCO2(uint16_t ppm) {
-  if (ppm < green_ppm)   { setLedRGB(0, 80, 0); return; }     // green
-  if (ppm < yellow_ppm)  { setLedRGB(80, 80, 0); return; }    // yellow
-  if (ppm < orange_ppm)  { setLedRGB(120, 40, 0); return; }   // orange 
-  if (ppm < red_ppm)     { setLedRGB(140, 0, 0); return; }    // red
-  setLedRGB(80, 0, 120);                                // purple
+// Called from the Zigbee stack task, so only store the requested state here.
+// The NeoPixel driver is not thread-safe and is driven by loop() only.
+static void onLedChange(bool state, uint8_t level) {
+  g_ledEnabled = state;
+  g_ledLevel100 = (level > 100) ? 100 : level;
 }
 
-
-// LED blink
 static void updateLedByCO2(uint16_t ppm) {
+  static uint16_t lastPpm = 0xFFFF;
+  static uint8_t  lastBr  = 255;
+  static bool     lastOn  = true;
+
   if (!g_ledEnabled) {
-    pixels.clear();
-    pixels.show();
+    if (lastPpm != 0xFFFF) {
+      pixels.clear();
+      pixels.show();
+      lastPpm = 0xFFFF;
+    }
     return;
   }
 
-  // --- 1) Maximum brightness from HA (0..100% -> 0..255) ---
-  uint8_t maxBr = (uint8_t)((uint16_t)g_ledLevel100 * 255 / 100);
+  // Maximum brightness requested from Home Assistant (0..100 % -> 0..255)
+  const uint8_t maxBr = (uint8_t)((uint32_t)g_ledLevel100 * 255 / 100);
 
-  // --- 2) Exponential brightness scale based on CO2 ---
-  //  - below ~800 ppm: almost dark
+  // Exponential brightness scale based on CO2:
+  //  - near 400 ppm: almost dark
   //  - around 1500 ppm: sharp increase
-  //  - >= 2000 ppm: near maximum
+  //  - >= red_ppm: near maximum
   const float CO2_MIN = 400.0f;
   const float CO2_MAX = (float)red_ppm;
 
@@ -112,74 +105,50 @@ static void updateLedByCO2(uint16_t ppm) {
   } else if (ppm >= CO2_MAX) {
     x = 1.0f;
   } else {
-    x = (float)(ppm - CO2_MIN) / (CO2_MAX - CO2_MIN); // 0..1
+    x = (float)(ppm - CO2_MIN) / (CO2_MAX - CO2_MIN);  // 0..1
   }
 
-  // Exponent: the higher gamma, the sharper the "flash"
-  const float gamma = 3.0f;   // 2.0 is softer, 3.0 is sharp, 4.0 is very sharp
-  float k = powf(x, gamma);  // 0..1
-
-  // minimum backlight so the LED doesn't completely "disappear"
-  const float k_min = 0.08f; // 8% from max
+  const float gamma = 3.0f;  // 2.0 softer, 3.0 sharp, 4.0 very sharp
+  float k = powf(x, gamma);
+  const float k_min = 0.08f;  // keep the LED faintly lit so status is visible
   k = k_min + (1.0f - k_min) * k;
+  const uint8_t br = (uint8_t)(maxBr * k);
 
-  uint8_t br = (uint8_t)(maxBr * k);
-  pixels.setBrightness(br);
+  // Blink at/above red_ppm (1 Hz).
+  const bool blink = (ppm >= red_ppm);
+  const bool on = !blink || ((millis() / 500) % 2 == 0);
 
-  // --- 3) blinking at >= 1999 ppm --- ---
-  if (ppm >= red_ppm) {
-    bool on = ((millis() / 500) % 2) == 0; // 1 Гц
-    if (on) pixels.setPixelColor(0, pixels.Color(160, 0, 0));
-    else    pixels.setPixelColor(0, pixels.Color(0, 0, 0));
-    pixels.show();
-    return;
-  }
-
-  // --- 4) color steps ---
+  // Color steps.
   uint8_t r = 0, g = 0, b = 0;
+  if (ppm < green_ppm)        { g = 120; }           // green
+  else if (ppm < yellow_ppm)  { r = 120; g = 120; }  // yellow
+  else if (ppm < orange_ppm)  { r = 160; g = 60; }   // orange
+  else                        { r = 160; }           // red
 
-  if (ppm < 800) {
-    r = 0;   g = 120; b = 0;   // green
-  } else if (ppm < yellow_ppm) {
-    r = 120; g = 120; b = 0;   // yellow
-  } else if (ppm < orange_ppm) {
-    r = 160; g = 60;  b = 0;   // orange
-  } else {
-    r = 160; g = 0;   b = 0;   // red
-  }
+  // Only touch the LED strip when something actually changed (blink toggles
+  // count). This avoids re-rendering the strip on every loop iteration.
+  if (ppm == lastPpm && br == lastBr && on == lastOn) return;
+  lastPpm = ppm;
+  lastBr = br;
+  lastOn = on;
 
-  pixels.setPixelColor(0, pixels.Color(r, g, b));
+  pixels.setBrightness(br);
+  pixels.setPixelColor(0, on ? pixels.Color(r, g, b) : pixels.Color(0, 0, 0));
   pixels.show();
-}
-
-
-
-static void onLedChange(bool state, uint8_t level) {
-  g_ledEnabled = state;
-  if (level > 100) level = 100;
-  g_ledLevel100 = level;
-
-  // apply brightness immediately (0..100 -> 0..255)
-  uint8_t b = (uint8_t)((uint16_t)g_ledLevel100 * 255 / 100);
-  pixels.setBrightness(b);
-
-  // if turned off — switch off
-  if (!g_ledEnabled) {
-    pixels.clear();
-    pixels.show();
-  }
 }
 
 // ----------- Alarm --------------
 static void updateCo2Alarm(uint16_t ppm) {
-  if (!g_zclReady) return;
-
-  bool newAlarm = (ppm >= red_ppm);
+  const bool newAlarm = (ppm >= red_ppm);
   if (newAlarm == g_alarm) return;
 
   g_alarm = newAlarm;
-
-  zbAlarm.setBinaryInput(g_alarm);
+  if (Zigbee.connected()) {
+    zbAlarm.setBinaryInput(g_alarm);
+    // setBinaryInput() only updates the attribute locally; an explicit report
+    // is required for the coordinator (Home Assistant) to see the change.
+    zbAlarm.reportBinaryInput();
+  }
 }
 
 // ---------- SCD4x init ----------
@@ -188,23 +157,34 @@ static bool initScd4x() {
 
   scd4x.begin(Wire, SCD4X_I2C_ADDR);
 
-  uint16_t err = 0;
+  int16_t err = 0;
   char errMsg[64];
 
-  (void)scd4x.stopPeriodicMeasurement();
-  delay(50);
+  // Leaving periodic mode is required before changing the configuration.
+  // The library's stopPeriodicMeasurement() already waits ~500 ms.
+  err = scd4x.stopPeriodicMeasurement();
+  if (err) {
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
+    Serial.printf("SCD4x stopPeriodicMeasurement failed: %s\n", errMsg);
+  }
 
   // ---- ASC target (fresh air reference) ----
-  // Usually 400 ppm for outdoor air
+  // Outdoor air is normally assumed to be 400 ppm.
+  err = scd4x.setAutomaticSelfCalibrationEnabled(1);
+  if (err) {
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
+    Serial.printf("SCD4x setASC enabled failed: %s\n", errMsg);
+  }
+
   err = scd4x.setAutomaticSelfCalibrationTarget(400);
   if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
     Serial.printf("SCD4x setASC target failed: %s\n", errMsg);
   }
 
   err = scd4x.startPeriodicMeasurement();
   if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
     Serial.printf("SCD4x startPeriodicMeasurement failed: %s\n", errMsg);
     return false;
   }
@@ -220,7 +200,7 @@ static bool readScd4x(uint16_t &co2ppm, float &tempC, float &rh) {
   bool dataReady = false;
   err = scd4x.getDataReadyStatus(dataReady);
   if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
     Serial.printf("SCD4x getDataReadyStatus failed: %s\n", errMsg);
     return false;
   }
@@ -228,21 +208,20 @@ static bool readScd4x(uint16_t &co2ppm, float &tempC, float &rh) {
 
   err = scd4x.readMeasurement(co2ppm, tempC, rh);
   if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
+    errorToString((uint16_t)err, errMsg, sizeof(errMsg));
     Serial.printf("SCD4x readMeasurement failed: %s\n", errMsg);
     return false;
   }
 
-  if (co2ppm == 0) return false;
+  if (co2ppm == 0) return false;  // invalid / first measurement
   return true;
 }
-
 
 // ---------- Zigbee reset / manual report ----------
 static void handleButton() {
   if (digitalRead(button) != LOW) return;
 
-  delay(100);
+  delay(100);  // debounce
   uint32_t start = millis();
 
   while (digitalRead(button) == LOW) {
@@ -251,7 +230,8 @@ static void handleButton() {
       Serial.println("Factory reset Zigbee + reboot...");
       setLedRGB(120, 0, 0);
       delay(300);
-      Zigbee.factoryReset();
+      Zigbee.factoryReset();  // reboots the device
+      delay(1000);            // fallback if the stack did not reboot
       ESP.restart();
     }
   }
@@ -267,19 +247,19 @@ void setup() {
   delay(200);
 
   pinMode(button, INPUT_PULLUP);
-  
-  pixels.setBrightness(40);  
+
   pixels.begin();
+  pixels.setBrightness(40);
   pixels.clear();
   pixels.show();
 
-  setLedRGB(0, 0, 60); // boot blue
+  setLedRGB(0, 0, 60);  // boot blue
 
   if (!initScd4x()) {
-    setLedRGB(80, 0, 80); // sensor error purple
+    setLedRGB(80, 0, 80);  // sensor error purple
   }
 
-  // Zigbee endpoints
+  // ---- Sensor endpoints ----
   zbTempHum.setManufacturerAndModel("Custom", "ESP32C5_SCD4x");
   zbTempHum.setMinMaxValue(-10, 60);
   zbTempHum.setTolerance(0.2f);
@@ -288,9 +268,18 @@ void setup() {
   zbCO2.setManufacturerAndModel("Custom", "ESP32C5_SCD4x");
   zbCO2.setMinMaxValue(0, 10000);
   zbCO2.setTolerance(50);
-  // Zigbee LED dimmer endpoint (brightness control from HA)
+
+  // ---- LED dimmer endpoint (brightness control from HA) ----
   zbLedDim.setManufacturerAndModel("Custom", "ESP32C5_SCD4x_LED");
-  zbLedDim.onLightChange(onLedChange);  // callback state+level :contentReference[oaicite:1]{index=1}
+  zbLedDim.onLightChange(onLedChange);
+
+  // ---- CO2 alarm endpoint (binary input) ----
+  // The binary input cluster MUST be added before the endpoint is registered
+  // with Zigbee.addEndpoint(); adding it after begin() has no effect.
+  zbAlarm.setManufacturerAndModel("Custom", "ESP32C5_SCD4x");
+  zbAlarm.addBinaryInput();
+  zbAlarm.setBinaryInputApplication(BINARY_INPUT_APPLICATION_TYPE_SECURITY_CARBON_DIOXIDE_DETECTION);
+  zbAlarm.setBinaryInputDescription("CO2 alarm");
 
   Zigbee.addEndpoint(&zbAlarm);
   Zigbee.addEndpoint(&zbLedDim);
@@ -305,32 +294,26 @@ void setup() {
     ESP.restart();
   }
 
-  while (!Zigbee.connected()) delay(100);
-  Serial.println("Zigbee connected.");
-  g_connectedAt = millis();   // timestamp, then we wait
-
-  delay(500);
-  if (!g_zclReady && Zigbee.connected() && g_connectedAt && (millis() - g_connectedAt > 2000)) {
-    g_zclReady = true;
-
-    // --- Alarm endpoint (now the lock is already ready) ---
-    zbAlarm.addBinaryInput();
-    zbAlarm.setBinaryInputApplication(BINARY_INPUT_APPLICATION_TYPE_SECURITY_CARBON_DIOXIDE_DETECTION);
-    zbAlarm.setBinaryInputDescription("CO2 alarm");
-    zbAlarm.setBinaryInput(false);
-    zbLedDim.setLight(g_ledEnabled, g_ledLevel100); // безопаснее после ready
-
-    // apply brightness/on locally
-    onLedChange(g_ledEnabled, g_ledLevel100);
-    zbLedDim.restoreLight();
+  uint32_t waitStart = millis();
+  while (!Zigbee.connected()) {
+    delay(100);
+    if (millis() - waitStart > 5000) {
+      Serial.println("Waiting for Zigbee network...");
+      waitStart = millis();
+    }
   }
+  Serial.println("Zigbee connected.");
 
-  
-  // reporting
+  // Endpoints are registered now, so initial attribute values can be set.
+  zbAlarm.setBinaryInput(false);
+  zbLedDim.setLight(g_ledEnabled, g_ledLevel100);  // publishes state to HA
+
+  // Reporting intervals (must be configured after Zigbee.begin()).
   zbTempHum.setReporting(10, 300, 0.2f);
   zbTempHum.setHumidityReporting(10, 300, 1.0f);
   zbCO2.setReporting(0, 30, 0);
-  setLedRGB(0, 60, 0); // ready green (before first CO2)
+
+  setLedRGB(0, 60, 0);  // ready green until the first CO2 reading
 }
 
 void loop() {
@@ -346,17 +329,18 @@ void loop() {
     float rh = NAN;
 
     if (readScd4x(co2ppm, tempC, rh)) {
-      Serial.printf("SCD4x: CO2=%u ppm, T=%.2f C, RH=%.2f %%\n", co2ppm, tempC, rh);
+      Serial.printf("SCD4x: CO2=%u ppm, T=%.2f C, RH=%.2f %%\n",
+                    (unsigned)co2ppm, tempC, rh);
+
       g_lastCO2 = co2ppm;
       g_hasCO2 = true;
+
       zbCO2.setCarbonDioxide((float)co2ppm);
       zbTempHum.setTemperature(tempC);
       zbTempHum.setHumidity(rh);
-      
-      updateLedByCO2(co2ppm);
       updateCo2Alarm(co2ppm);
 
-      if (now - lastReport >= ZB_REPORT_MS) {
+      if (now - lastReport >= ZB_REPORT_MS && Zigbee.connected()) {
         lastReport = now;
         zbCO2.report();
         zbTempHum.report();
@@ -364,9 +348,12 @@ void loop() {
       }
     }
   }
-  if (g_hasCO2) {
-    updateLedByCO2(g_lastCO2);   // will blink steadily, even if the sensor updates rarely
+
+  // Refresh the LED every loop so the alarm blink stays smooth and HA changes
+  // are applied immediately, even between sensor updates.
+  if (g_hasCO2 || !g_ledEnabled) {
+    updateLedByCO2(g_lastCO2);
   }
+
   delay(20);
 }
-
