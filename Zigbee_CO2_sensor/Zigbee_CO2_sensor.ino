@@ -137,6 +137,55 @@ static void updateLedByCO2(uint16_t ppm) {
   pixels.show();
 }
 
+// ---------- Attribute reports ----------
+// The Zigbee library's report() functions use address mode
+// ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT, i.e. they look up the
+// destination in the local binding table. If that binding is missing (for
+// example after re-interviewing or changing the coordinator) the report is
+// dropped and the value silently stops updating in Home Assistant, while a
+// manual Z2M "refresh" (a read request) still works.
+//
+// Send the report explicitly to the coordinator instead: short address 0x0000,
+// ZCL endpoint 1. This does not depend on the binding table.
+static bool reportAttribute(uint8_t srcEndpoint, uint16_t clusterId, uint16_t attrId) {
+  esp_zb_zcl_report_attr_cmd_t cmd = {};
+  cmd.zcl_basic_cmd.dst_addr_u.addr_short = 0x0000;  // coordinator
+  cmd.zcl_basic_cmd.dst_endpoint = 1;                // coordinator ZCL endpoint
+  cmd.zcl_basic_cmd.src_endpoint = srcEndpoint;
+  cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+  cmd.clusterID = clusterId;
+  cmd.attributeID = attrId;
+  cmd.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+  cmd.manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC;
+
+  esp_zb_lock_acquire(portMAX_DELAY);
+  const esp_err_t ret = esp_zb_zcl_report_attr_cmd_req(&cmd);
+  esp_zb_lock_release();
+
+  if (ret != ESP_OK) {
+    Serial.printf("Report ep%d cluster 0x%04x failed: 0x%x (%s)\n",
+                  srcEndpoint, clusterId, (unsigned)ret, esp_err_to_name(ret));
+    return false;
+  }
+  return true;
+}
+
+static bool reportMeasurements() {
+  const bool co2 = reportAttribute(
+    EP_CO2,
+    ESP_ZB_ZCL_CLUSTER_ID_CARBON_DIOXIDE_MEASUREMENT,
+    ESP_ZB_ZCL_ATTR_CARBON_DIOXIDE_MEASUREMENT_MEASURED_VALUE_ID);
+  const bool temp = reportAttribute(
+    EP_TEMP_HUM,
+    ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+    ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID);
+  const bool hum = reportAttribute(
+    EP_TEMP_HUM,
+    ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT,
+    ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_VALUE_ID);
+  return co2 && temp && hum;
+}
+
 // ----------- Alarm --------------
 static void updateCo2Alarm(uint16_t ppm) {
   const bool newAlarm = (ppm >= red_ppm);
@@ -147,7 +196,10 @@ static void updateCo2Alarm(uint16_t ppm) {
     zbAlarm.setBinaryInput(g_alarm);
     // setBinaryInput() only updates the attribute locally; an explicit report
     // is required for the coordinator (Home Assistant) to see the change.
-    zbAlarm.reportBinaryInput();
+    reportAttribute(
+      EP_ALARM,
+      ESP_ZB_ZCL_CLUSTER_ID_BINARY_INPUT,
+      ESP_ZB_ZCL_ATTR_BINARY_INPUT_PRESENT_VALUE_ID);
   }
 }
 
@@ -237,8 +289,7 @@ static void handleButton() {
   }
 
   Serial.println("Manual report()");
-  zbTempHum.report();
-  zbCO2.report();
+  reportMeasurements();
 }
 
 // ---------- Arduino ----------
@@ -342,9 +393,8 @@ void loop() {
 
       if (now - lastReport >= ZB_REPORT_MS && Zigbee.connected()) {
         lastReport = now;
-        zbCO2.report();
-        zbTempHum.report();
-        Serial.println("Zigbee report sent.");
+        const bool ok = reportMeasurements();
+        Serial.printf("Zigbee report %s\n", ok ? "sent." : "FAILED.");
       }
     }
   }
