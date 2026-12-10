@@ -1,4 +1,4 @@
-# AGENT.md
+# AGENTS.md
 
 Guidance for AI coding agents working in this repository.
 
@@ -35,14 +35,20 @@ idf.py -C <project_dir> flash monitor
   rmaker_common, esp_encrypted_img, ...) via the component manager; the lock file
   is `dependencies.lock`. Do not hand-edit anything under `managed_components/` —
   it is regenerated and is not tracked by git.
-- Both projects use `partitions.csv` and `sdkconfig.defaults` / `sdkconfig`.
-  Prefer changing `sdkconfig.defaults` (or `menuconfig`) over editing `sdkconfig`
-  directly; never edit `sdkconfig` by hand unless you must tweak a local value.
+- `OpenThread_Board_Router` uses a custom `partitions.csv`; `Threads_CO2_sensor`
+  uses the default partition table. Prefer changing `sdkconfig.defaults`
+  (or `menuconfig`) over editing `sdkconfig` directly; only hand-edit `sdkconfig`
+  for local overrides.
+- `OpenThread_Board_Router/sdkconfig.ci.*` are leftover fragments from the
+  upstream ESP-IDF `ot_rcp` example (transport/coex variants: `rcp_uart`,
+  `rcp_spi`, `rcp_usb`, `ext_coex`). Nothing in the repo selects them
+  automatically; if transport behavior matters, check them rather than assuming
+  they are active.
 - `Threads_CO2_sensor/.clangd` configures clangd for this project; `.devcontainer/`
   provides a Docker image with ESP-IDF preinstalled if a container is preferred
   over a local IDF install.
-- Target chip is esp32c5 for both projects — verify with `idf.py --preview
-  set-target` output before building for a different target.
+- Target chip is esp32c5 for both projects (`CONFIG_IDF_TARGET` in `sdkconfig`);
+  run `idf.py set-target` rather than editing target settings by hand.
 
 ### Arduino sketches (`Zigbee_*`)
 
@@ -59,15 +65,19 @@ folders are local build output and are not tracked by git.
 
 ## Repo conventions
 
-- No `.gitignore` exists yet. Generated output (`build/`, `managed_components/`,
-  `sdkconfig` backups, `.DS_Store`) is currently untracked but not ignored — do
-  not commit build artifacts or vendored components.
-- Commit history style is terse: `Update <project> firmware`, `Add README.md`,
-  `Initial commit from template`. Follow that style.
+- There is a root `.gitignore` covering macOS artifacts (`.DS_Store`, etc.).
+  Per-project ones ignore `build/` (`OpenThread_Board_Router/.gitignore` also
+  ignores `.ansible`); `Threads_CO2_sensor/` has none, so its `build/` and
+  `managed_components/` are untracked but not ignored. Never commit build
+  artifacts, vendored components, `sdkconfig.old`, or `.DS_Store`.
+- Commit messages are short free-form subjects with no prefixes (for example
+  `Update Zigbee_CO2_sensor`, `Improve Zigbee CO2 FW`, `Add README to
+  Zigbee_CO2_sensor`). Follow that style; no Conventional Commits.
 - `Threads_CO2_sensor/` came from an Espressif template ("Initial commit from
   template"); keep the template's component structure intact when adding features.
-- READMEs live inside project directories; there is deliberately no root README.
-  Keep device/user documentation in `<project>/README.md`.
+- READMEs live inside project directories (`OpenThread_Board_Router/README.md`,
+  `Zigbee_CO2_sensor/README.md`); there is no root README. Add device/user
+  documentation in the project's own `README.md`.
 
 ## What not to do
 
