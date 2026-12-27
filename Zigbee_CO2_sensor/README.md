@@ -34,11 +34,6 @@ Tested with:
 - Adafruit NeoPixel 1.15.6
 
 ```sh
-arduino-cli core install esp32:esp32
-arduino-cli lib install "Sensirion I2C SCD4x" "Adafruit NeoPixel"
-```
-
-```sh
 # install on MacOS
 brew install arduino-cli
 ```
@@ -51,6 +46,12 @@ eselect repository enable guru
 emaint sync --repo guru
 ## Install
 emerge arduino-cli
+```
+
+```sh
+# Install libs
+arduino-cli core install esp32:esp32
+arduino-cli lib install "Sensirion I2C SCD4x" "Adafruit NeoPixel"
 ```
 
 ## Build and flash from the console
